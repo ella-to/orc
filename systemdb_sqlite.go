@@ -130,7 +130,7 @@ func (s *sqliteSystemDB) insertWorkflow(ctx context.Context, in insertWorkflowIn
 
 	var inserted bool
 	err := s.db.Exec(ctx, func(ctx context.Context, conn *sqlite.Conn) (err error) {
-		defer conn.Save(&err)
+		defer conn.Save()(&err)
 
 		// Try to insert; on conflict do nothing.
 		stmt, err := conn.Prepare(ctx, `
@@ -536,7 +536,7 @@ func (s *sqliteSystemDB) updateWorkflowStatus(ctx context.Context, in updateWork
 	args = append(args, in.WorkflowID)
 	q := "UPDATE workflow_status SET " + strings.Join(sets, ", ") + " WHERE workflow_uuid = ?;"
 	return s.db.Exec(ctx, func(ctx context.Context, conn *sqlite.Conn) (err error) {
-		defer conn.Save(&err)
+		defer conn.Save()(&err)
 		stmt, err := conn.Prepare(ctx, q, args...)
 		if err != nil {
 			return err
@@ -555,7 +555,7 @@ func (s *sqliteSystemDB) cancelWorkflow(ctx context.Context, workflowID string) 
 
 func (s *sqliteSystemDB) resumeWorkflow(ctx context.Context, workflowID string) error {
 	return s.db.Exec(ctx, func(ctx context.Context, conn *sqlite.Conn) (err error) {
-		defer conn.Save(&err)
+		defer conn.Save()(&err)
 		stmt, err := conn.Prepare(ctx, `
 			UPDATE workflow_status
 			SET status = ?, updated_at = ?, attempts = 0, error = NULL, output = NULL,
@@ -576,7 +576,7 @@ func (s *sqliteSystemDB) deleteWorkflows(ctx context.Context, ids []string) erro
 		return nil
 	}
 	return s.db.Exec(ctx, func(ctx context.Context, conn *sqlite.Conn) (err error) {
-		defer conn.Save(&err)
+		defer conn.Save()(&err)
 		args := make([]any, 0, len(ids))
 		for _, id := range ids {
 			args = append(args, id)
@@ -609,7 +609,7 @@ func (s *sqliteSystemDB) gcWorkflows(ctx context.Context, in listWorkflowsInput)
 	q := "DELETE FROM workflow_status " + where + " RETURNING workflow_uuid;"
 	var n int
 	err := s.db.Exec(ctx, func(ctx context.Context, conn *sqlite.Conn) (err error) {
-		defer conn.Save(&err)
+		defer conn.Save()(&err)
 		stmt, err := conn.Prepare(ctx, q, args...)
 		if err != nil {
 			return err
@@ -639,7 +639,7 @@ func (s *sqliteSystemDB) forkWorkflow(ctx context.Context, in forkWorkflowInput)
 		newID = uuid.NewString()
 	}
 	err := s.db.Exec(ctx, func(ctx context.Context, conn *sqlite.Conn) (err error) {
-		defer conn.Save(&err)
+		defer conn.Save()(&err)
 
 		// Copy the original workflow row (status -> ENQUEUED, error/output cleared).
 		stmt, err := conn.Prepare(ctx, `
@@ -729,7 +729,7 @@ func (s *sqliteSystemDB) checkStepOutput(ctx context.Context, workflowID string,
 
 func (s *sqliteSystemDB) recordStepOutput(ctx context.Context, in recordStepInput) error {
 	return s.db.Exec(ctx, func(ctx context.Context, conn *sqlite.Conn) (err error) {
-		defer conn.Save(&err)
+		defer conn.Save()(&err)
 		stmt, err := conn.Prepare(ctx, `
 			INSERT INTO operation_outputs (workflow_uuid, function_id, function_name, output, error, child_workflow_id, created_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?);`,
@@ -792,7 +792,7 @@ func (s *sqliteSystemDB) enqueueNotification(ctx context.Context, in enqueueNoti
 		in.MessageUUID = uuid.NewString()
 	}
 	return s.db.Exec(ctx, func(ctx context.Context, conn *sqlite.Conn) (err error) {
-		defer conn.Save(&err)
+		defer conn.Save()(&err)
 		stmt, err := conn.Prepare(ctx, `
 			INSERT INTO notifications (destination_uuid, topic, message, message_uuid, created_at)
 			VALUES (?, ?, ?, ?, ?);`,
@@ -808,7 +808,7 @@ func (s *sqliteSystemDB) enqueueNotification(ctx context.Context, in enqueueNoti
 func (s *sqliteSystemDB) popNotification(ctx context.Context, destinationID, topic string) (*notificationRecord, error) {
 	var rec *notificationRecord
 	err := s.db.Exec(ctx, func(ctx context.Context, conn *sqlite.Conn) (err error) {
-		defer conn.Save(&err)
+		defer conn.Save()(&err)
 		// Find the oldest unconsumed notification.
 		stmt, err := conn.Prepare(ctx, `
 			SELECT id, topic, message, created_at
@@ -850,7 +850,7 @@ func (s *sqliteSystemDB) popNotification(ctx context.Context, destinationID, top
 
 func (s *sqliteSystemDB) setEvent(ctx context.Context, in setEventInput) error {
 	return s.db.Exec(ctx, func(ctx context.Context, conn *sqlite.Conn) (err error) {
-		defer conn.Save(&err)
+		defer conn.Save()(&err)
 		stmt, err := conn.Prepare(ctx, `
 			INSERT INTO workflow_events (workflow_uuid, key, value, created_at, updated_at)
 			VALUES (?, ?, ?, ?, ?)
@@ -933,7 +933,7 @@ func (s *sqliteSystemDB) dequeueWorkflows(ctx context.Context, in dequeueInput) 
 
 	var ids []string
 	err = s.db.Exec(ctx, func(ctx context.Context, conn *sqlite.Conn) (err error) {
-		defer conn.Save(&err)
+		defer conn.Save()(&err)
 
 		now := nowMs()
 
@@ -1011,7 +1011,7 @@ func (s *sqliteSystemDB) recordQueueDispatch(ctx context.Context, queueName stri
 		return nil
 	}
 	return s.db.Exec(ctx, func(ctx context.Context, conn *sqlite.Conn) (err error) {
-		defer conn.Save(&err)
+		defer conn.Save()(&err)
 		now := nowMs()
 		// Single multi-row INSERT instead of one statement per workflow.
 		var sb strings.Builder
