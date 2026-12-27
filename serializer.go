@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"strings"
 )
 
 // Serializer encodes/decodes values that pass through the durable boundary
@@ -32,6 +33,8 @@ type Serializer interface {
 // without breaking the wire format.
 type jsonSerializer struct{}
 
+const envelopePrefix = `{"v":`
+
 type jsonEnvelope struct {
 	V json.RawMessage `json:"v"`
 }
@@ -44,17 +47,31 @@ func (jsonSerializer) Encode(v any) (string, error) {
 	if err != nil {
 		return "", wrapError(ErrSerialization, err, "encode")
 	}
-	env := jsonEnvelope{V: raw}
-	out, err := json.Marshal(env)
-	if err != nil {
-		return "", wrapError(ErrSerialization, err, "encode envelope")
-	}
-	return string(out), nil
+	// raw is already compact, valid JSON: wrap it without a second marshal.
+	return envelopePrefix + string(raw) + "}", nil
 }
 
 func (jsonSerializer) Decode(s string, into any) (any, error) {
 	if s == "" {
 		return nil, nil
+	}
+	// Fast path: unwrap what Encode wrote without parsing the envelope. On any
+	// error fall through to the full parse, which also reports it.
+	if len(s) > len(envelopePrefix) && strings.HasPrefix(s, envelopePrefix) && s[len(s)-1] == '}' {
+		body := s[len(envelopePrefix) : len(s)-1]
+		if body == "null" {
+			return nil, nil
+		}
+		if into != nil {
+			if err := json.Unmarshal([]byte(body), into); err == nil {
+				return into, nil
+			}
+		} else {
+			var v any
+			if err := json.Unmarshal([]byte(body), &v); err == nil {
+				return v, nil
+			}
+		}
 	}
 	var env jsonEnvelope
 	if err := json.Unmarshal([]byte(s), &env); err != nil {

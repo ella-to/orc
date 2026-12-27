@@ -54,6 +54,10 @@ type WorkflowStatus struct {
 	ForkedFrom         string             `json:"forked_from,omitempty"`
 	ParentWorkflowID   string             `json:"parent_workflow_id,omitempty"`
 	CronSchedule       string             `json:"cron_schedule,omitempty"`
+
+	// rawInput is Input as stored, so re-running a row doesn't have to
+	// re-encode it.
+	rawInput string
 }
 
 // StepInfo describes one checkpointed step.

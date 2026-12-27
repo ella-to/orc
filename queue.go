@@ -24,6 +24,10 @@ type WorkflowQueue struct {
 	WithPriority      bool
 }
 
+func (q *WorkflowQueue) limitsConcurrency() bool {
+	return q.WorkerConcurrency > 0 || q.GlobalConcurrency > 0
+}
+
 // QueueOption configures a queue.
 type QueueOption func(*WorkflowQueue)
 
@@ -200,30 +204,27 @@ func (r *queueRunner) dispatchOne(q *WorkflowQueue) {
 		}
 	}
 
-	ids, err := r.c.systemDB.dequeueWorkflows(ctx, dequeueInput{
+	claimed, err := r.c.systemDB.dequeueWorkflows(ctx, dequeueInput{
 		QueueName:    q.Name,
 		Limit:        limit,
 		ExecutorID:   r.c.cfg.ExecutorID,
 		AppVersion:   r.c.cfg.ApplicationVersion,
 		WithPriority: q.WithPriority,
 	})
-	if err != nil || len(ids) == 0 {
+	if err != nil || len(claimed) == 0 {
 		return
 	}
+	if len(claimed) == limit {
+		// Full batch: there may be more, so don't wait for the next poll.
+		r.c.core.wakeQueue()
+	}
 
-	_ = r.c.systemDB.recordQueueDispatch(ctx, q.Name, ids)
-
-	for _, id := range ids {
-		st, err := r.c.systemDB.getWorkflowStatus(ctx, id, true)
-		if err != nil || st == nil {
-			continue
-		}
-		_, err = runRegisteredWorkflowFromDB(r.c, *st)
-		if err != nil {
-			r.c.logger.Error("dispatch failed", "workflow_id", id, "name", st.Name, "err", err)
+	for _, st := range claimed {
+		if _, err := startWorkflowFromRow(r.c, st, true); err != nil {
+			r.c.logger.Error("dispatch failed", "workflow_id", st.ID, "name", st.Name, "err", err)
 			es := err.Error()
 			_ = r.c.systemDB.updateWorkflowStatus(context.Background(), updateWorkflowStatusInput{
-				WorkflowID:  id,
+				WorkflowID:  st.ID,
 				Status:      WorkflowStatusError,
 				ErrorString: &es,
 				Now:         time.Now(),

@@ -1,11 +1,14 @@
 package orc
 
 import (
+	"cmp"
 	"context"
 	"embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 
@@ -129,9 +132,7 @@ func (s *sqliteSystemDB) insertWorkflow(ctx context.Context, in insertWorkflowIn
 	}
 
 	var inserted bool
-	err := s.db.Exec(ctx, func(ctx context.Context, conn *sqlite.Conn) (err error) {
-		defer conn.Save()(&err)
-
+	err := s.db.Write(ctx, func(ctx context.Context, conn *sqlite.Conn) error {
 		// Try to insert; on conflict do nothing.
 		stmt, err := conn.Prepare(ctx, `
 			INSERT INTO workflow_status (
@@ -149,7 +150,8 @@ func (s *sqliteSystemDB) insertWorkflow(ctx context.Context, in insertWorkflowIn
 				?, ?, ?,
 				?, ?, ?, ?, ?
 			)
-			ON CONFLICT(workflow_uuid) DO NOTHING;
+			ON CONFLICT(workflow_uuid) DO NOTHING
+			RETURNING 1;
 		`,
 			st.ID, string(st.Status), st.Name, outStr, errStr,
 			st.ExecutorID, st.ApplicationVersion, st.ApplicationID,
@@ -161,31 +163,21 @@ func (s *sqliteSystemDB) insertWorkflow(ctx context.Context, in insertWorkflowIn
 		if err != nil {
 			return err
 		}
-		if _, err := stmt.Step(); err != nil {
+		defer stmt.Reset()
+		// RETURNING yields a row only for an actual insert; no row means the
+		// ON CONFLICT branch fired and the workflow already existed.
+		if inserted, err = stmt.Step(); err != nil {
 			return err
 		}
-
-		// changes() returns the number of rows actually affected by the
-		// most recent DML. If 0, the ON CONFLICT branch fired and the row
-		// already existed. This is the only reliable way to detect a
-		// conflict-noop because matching on createdAt/status would race
-		// any concurrent transition (e.g., the queue runner moving the
-		// row to PENDING between our insert and read-back).
-		cs, err := conn.Prepare(ctx, `SELECT changes() AS c;`)
-		if err != nil {
-			return err
-		}
-		defer cs.Reset()
-		hasRow, err := cs.Step()
-		if err != nil {
-			return err
-		}
-		if hasRow {
-			inserted = cs.GetInt64("c") > 0
+		if inserted && in.ParentStep != nil {
+			return insertStep(ctx, conn, *in.ParentStep)
 		}
 		return nil
 	})
 	if err != nil {
+		if errors.Is(err, errStepRecorded) {
+			return res, err
+		}
 		// Surface dedup violations specially.
 		if isUniqueViolation(err) {
 			return res, wrapError(ErrDuplicate, err, "duplicate dedup id")
@@ -304,6 +296,35 @@ func (s *sqliteSystemDB) getWorkflowStatus(ctx context.Context, workflowID strin
 	return out, nil
 }
 
+// getWorkflowOutcome reads only what GetResult needs, leaving the output
+// serialized so the caller can decode it straight into its own type.
+func (s *sqliteSystemDB) getWorkflowOutcome(ctx context.Context, workflowID string) (*workflowOutcomeRecord, error) {
+	var out *workflowOutcomeRecord
+	err := s.db.Exec(ctx, func(ctx context.Context, conn *sqlite.Conn) error {
+		stmt, err := conn.Prepare(ctx, `
+			SELECT status, output, error
+			FROM workflow_status WHERE workflow_uuid = ?;`, workflowID)
+		if err != nil {
+			return err
+		}
+		defer stmt.Reset()
+		hasRow, err := stmt.Step()
+		if err != nil || !hasRow {
+			return err
+		}
+		out = &workflowOutcomeRecord{
+			Status:      WorkflowStatusType(stmt.GetText("status")),
+			Output:      stmt.GetText("output"),
+			ErrorString: stmt.GetText("error"),
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, wrapError(ErrUnknown, err, "get workflow outcome")
+	}
+	return out, nil
+}
+
 func (s *sqliteSystemDB) scanWorkflowRow(stmt *sqlite.Stmt, loadIO bool) (*WorkflowStatus, error) {
 	ws := &WorkflowStatus{
 		ID:                 stmt.GetText("workflow_uuid"),
@@ -327,7 +348,8 @@ func (s *sqliteSystemDB) scanWorkflowRow(stmt *sqlite.Stmt, loadIO bool) (*Workf
 		CronSchedule:       stmt.GetText("cron_schedule"),
 	}
 	if loadIO {
-		if v, err := s.serializer.Decode(stmt.GetText("input"), nil); err == nil {
+		ws.rawInput = stmt.GetText("input")
+		if v, err := s.serializer.Decode(ws.rawInput, nil); err == nil {
 			ws.Input = v
 		}
 		if v, err := s.serializer.Decode(stmt.GetText("output"), nil); err == nil {
@@ -350,10 +372,12 @@ func listWorkflowsWhere(in listWorkflowsInput) (string, []any) {
 		args  []any
 	)
 	if len(in.WorkflowIDs) > 0 {
-		conds = append(conds, "workflow_uuid IN ("+sqlite.Placeholders(len(in.WorkflowIDs))+")")
-		for _, id := range in.WorkflowIDs {
-			args = append(args, id)
-		}
+		// One JSON parameter keeps the SQL text constant. The cancel poller
+		// runs this with an ever-changing number of IDs, and each distinct
+		// text would stay in the per-connection statement cache forever.
+		ids, _ := json.Marshal(in.WorkflowIDs) // []string cannot fail
+		conds = append(conds, "workflow_uuid IN (SELECT value FROM json_each(?))")
+		args = append(args, string(ids))
 	}
 	if len(in.Status) > 0 {
 		conds = append(conds, "status IN ("+sqlite.Placeholders(len(in.Status))+")")
@@ -535,8 +559,7 @@ func (s *sqliteSystemDB) updateWorkflowStatus(ctx context.Context, in updateWork
 	}
 	args = append(args, in.WorkflowID)
 	q := "UPDATE workflow_status SET " + strings.Join(sets, ", ") + " WHERE workflow_uuid = ?;"
-	return s.db.Exec(ctx, func(ctx context.Context, conn *sqlite.Conn) (err error) {
-		defer conn.Save()(&err)
+	return s.db.Write(ctx, func(ctx context.Context, conn *sqlite.Conn) error {
 		stmt, err := conn.Prepare(ctx, q, args...)
 		if err != nil {
 			return err
@@ -554,8 +577,7 @@ func (s *sqliteSystemDB) cancelWorkflow(ctx context.Context, workflowID string) 
 }
 
 func (s *sqliteSystemDB) resumeWorkflow(ctx context.Context, workflowID string) error {
-	return s.db.Exec(ctx, func(ctx context.Context, conn *sqlite.Conn) (err error) {
-		defer conn.Save()(&err)
+	return s.db.Write(ctx, func(ctx context.Context, conn *sqlite.Conn) error {
 		stmt, err := conn.Prepare(ctx, `
 			UPDATE workflow_status
 			SET status = ?, updated_at = ?, attempts = 0, error = NULL, output = NULL,
@@ -575,8 +597,7 @@ func (s *sqliteSystemDB) deleteWorkflows(ctx context.Context, ids []string) erro
 	if len(ids) == 0 {
 		return nil
 	}
-	return s.db.Exec(ctx, func(ctx context.Context, conn *sqlite.Conn) (err error) {
-		defer conn.Save()(&err)
+	return s.db.Write(ctx, func(ctx context.Context, conn *sqlite.Conn) error {
 		args := make([]any, 0, len(ids))
 		for _, id := range ids {
 			args = append(args, id)
@@ -608,8 +629,7 @@ func (s *sqliteSystemDB) gcWorkflows(ctx context.Context, in listWorkflowsInput)
 	}
 	q := "DELETE FROM workflow_status " + where + " RETURNING workflow_uuid;"
 	var n int
-	err := s.db.Exec(ctx, func(ctx context.Context, conn *sqlite.Conn) (err error) {
-		defer conn.Save()(&err)
+	err := s.db.Write(ctx, func(ctx context.Context, conn *sqlite.Conn) error {
 		stmt, err := conn.Prepare(ctx, q, args...)
 		if err != nil {
 			return err
@@ -638,9 +658,7 @@ func (s *sqliteSystemDB) forkWorkflow(ctx context.Context, in forkWorkflowInput)
 	if newID == "" {
 		newID = uuid.NewString()
 	}
-	err := s.db.Exec(ctx, func(ctx context.Context, conn *sqlite.Conn) (err error) {
-		defer conn.Save()(&err)
-
+	err := s.db.Write(ctx, func(ctx context.Context, conn *sqlite.Conn) error {
 		// Copy the original workflow row (status -> ENQUEUED, error/output cleared).
 		stmt, err := conn.Prepare(ctx, `
 			INSERT INTO workflow_status (
@@ -727,19 +745,59 @@ func (s *sqliteSystemDB) checkStepOutput(ctx context.Context, workflowID string,
 	return rec, nil
 }
 
-func (s *sqliteSystemDB) recordStepOutput(ctx context.Context, in recordStepInput) error {
-	return s.db.Exec(ctx, func(ctx context.Context, conn *sqlite.Conn) (err error) {
-		defer conn.Save()(&err)
+// lastRecordedStep returns the highest recorded step ID, or -1 if none.
+func (s *sqliteSystemDB) lastRecordedStep(ctx context.Context, workflowID string) (int, error) {
+	last := -1
+	err := s.db.Exec(ctx, func(ctx context.Context, conn *sqlite.Conn) error {
 		stmt, err := conn.Prepare(ctx, `
-			INSERT INTO operation_outputs (workflow_uuid, function_id, function_name, output, error, child_workflow_id, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?);`,
-			in.WorkflowID, in.FunctionID, in.FunctionName, optStr(in.Output), optStr(in.ErrorString), nullableStr(in.ChildWorkflowID), nowMs())
+			SELECT COALESCE(MAX(function_id), -1) AS last
+			FROM operation_outputs WHERE workflow_uuid = ?;`, workflowID)
 		if err != nil {
 			return err
 		}
-		_, err = stmt.Step()
-		return err
+		defer stmt.Reset()
+		hasRow, err := stmt.Step()
+		if err != nil {
+			return err
+		}
+		if hasRow {
+			last = int(stmt.GetInt64("last"))
+		}
+		return nil
 	})
+	if err != nil {
+		return -1, wrapError(ErrUnknown, err, "last recorded step")
+	}
+	return last, nil
+}
+
+// recordStepOutput checkpoints a step. It returns errStepRecorded if the step
+// already has a recorded outcome, which is left untouched.
+func (s *sqliteSystemDB) recordStepOutput(ctx context.Context, in recordStepInput) error {
+	return s.db.Write(ctx, func(ctx context.Context, conn *sqlite.Conn) error {
+		return insertStep(ctx, conn, in)
+	})
+}
+
+func insertStep(ctx context.Context, conn *sqlite.Conn, in recordStepInput) error {
+	stmt, err := conn.Prepare(ctx, `
+		INSERT INTO operation_outputs (workflow_uuid, function_id, function_name, output, error, child_workflow_id, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(workflow_uuid, function_id) DO NOTHING
+		RETURNING 1;`,
+		in.WorkflowID, in.FunctionID, in.FunctionName, optStr(in.Output), optStr(in.ErrorString), nullableStr(in.ChildWorkflowID), nowMs())
+	if err != nil {
+		return err
+	}
+	defer stmt.Reset()
+	inserted, err := stmt.Step()
+	if err != nil {
+		return err
+	}
+	if !inserted {
+		return errStepRecorded
+	}
+	return nil
 }
 
 func (s *sqliteSystemDB) listSteps(ctx context.Context, workflowID string) ([]StepInfo, error) {
@@ -791,8 +849,7 @@ func (s *sqliteSystemDB) enqueueNotification(ctx context.Context, in enqueueNoti
 	if in.MessageUUID == "" {
 		in.MessageUUID = uuid.NewString()
 	}
-	return s.db.Exec(ctx, func(ctx context.Context, conn *sqlite.Conn) (err error) {
-		defer conn.Save()(&err)
+	return s.db.Write(ctx, func(ctx context.Context, conn *sqlite.Conn) error {
 		stmt, err := conn.Prepare(ctx, `
 			INSERT INTO notifications (destination_uuid, topic, message, message_uuid, created_at)
 			VALUES (?, ?, ?, ?, ?);`,
@@ -806,39 +863,52 @@ func (s *sqliteSystemDB) enqueueNotification(ctx context.Context, in enqueueNoti
 }
 
 func (s *sqliteSystemDB) popNotification(ctx context.Context, destinationID, topic string) (*notificationRecord, error) {
-	var rec *notificationRecord
-	err := s.db.Exec(ctx, func(ctx context.Context, conn *sqlite.Conn) (err error) {
-		defer conn.Save()(&err)
-		// Find the oldest unconsumed notification.
+	// Read-only check first so an idle Recv poll never takes the writer lock.
+	pending := false
+	err := s.db.Exec(ctx, func(ctx context.Context, conn *sqlite.Conn) error {
 		stmt, err := conn.Prepare(ctx, `
-			SELECT id, topic, message, created_at
-			FROM notifications
+			SELECT 1 FROM notifications
 			WHERE destination_uuid = ? AND topic = ? AND consumed = 0
-			ORDER BY id ASC LIMIT 1;`, destinationID, topic)
+			LIMIT 1;`, destinationID, topic)
+		if err != nil {
+			return err
+		}
+		defer stmt.Reset()
+		pending, err = stmt.Step()
+		return err
+	})
+	if err != nil {
+		return nil, wrapError(ErrUnknown, err, "pop notification")
+	}
+	if !pending {
+		return nil, nil
+	}
+
+	var rec *notificationRecord
+	err = s.db.Write(ctx, func(ctx context.Context, conn *sqlite.Conn) error {
+		// Consume the oldest pending notification.
+		stmt, err := conn.Prepare(ctx, `
+			UPDATE notifications SET consumed = 1
+			WHERE id = (
+				SELECT id FROM notifications
+				WHERE destination_uuid = ? AND topic = ? AND consumed = 0
+				ORDER BY id ASC LIMIT 1
+			)
+			RETURNING topic, message, created_at;`, destinationID, topic)
 		if err != nil {
 			return err
 		}
 		defer stmt.Reset()
 		hasRow, err := stmt.Step()
-		if err != nil {
+		if err != nil || !hasRow {
 			return err
 		}
-		if !hasRow {
-			return nil
-		}
-		id := stmt.GetInt64("id")
 		rec = &notificationRecord{
 			Topic:     stmt.GetText("topic"),
 			Message:   stmt.GetText("message"),
 			CreatedAt: tsToTime(stmt.GetInt64("created_at")),
 		}
-		// Mark consumed.
-		stmt2, err := conn.Prepare(ctx, `UPDATE notifications SET consumed = 1 WHERE id = ?;`, id)
-		if err != nil {
-			return err
-		}
-		_, err = stmt2.Step()
-		return err
+		return nil
 	})
 	if err != nil {
 		return nil, wrapError(ErrUnknown, err, "pop notification")
@@ -849,8 +919,7 @@ func (s *sqliteSystemDB) popNotification(ctx context.Context, destinationID, top
 // ---------- events ----------
 
 func (s *sqliteSystemDB) setEvent(ctx context.Context, in setEventInput) error {
-	return s.db.Exec(ctx, func(ctx context.Context, conn *sqlite.Conn) (err error) {
-		defer conn.Save()(&err)
+	return s.db.Write(ctx, func(ctx context.Context, conn *sqlite.Conn) error {
 		stmt, err := conn.Prepare(ctx, `
 			INSERT INTO workflow_events (workflow_uuid, key, value, created_at, updated_at)
 			VALUES (?, ?, ?, ?, ?)
@@ -896,21 +965,48 @@ func (s *sqliteSystemDB) getEvent(ctx context.Context, workflowID, key string) (
 
 // ---------- queues ----------
 
-func (s *sqliteSystemDB) dequeueWorkflows(ctx context.Context, in dequeueInput) ([]string, error) {
+// Claim statements, one per dispatch order. The rowid tie-breaker keeps rows
+// created in the same millisecond in insertion order. ENQUEUED is spelled out
+// (not bound) so the planner can use the partial FIFO index.
+const (
+	claimFIFOSQL     = claimPrefixSQL + `created_at ASC, rowid ASC` + claimSuffixSQL
+	claimPrioritySQL = claimPrefixSQL + `priority ASC, created_at ASC, rowid ASC` + claimSuffixSQL
+
+	claimPrefixSQL = `
+		UPDATE workflow_status
+		SET status = 'PENDING', executor_id = ?, started_at_ms = ?, updated_at = ?,
+		    attempts = attempts + 1
+		WHERE workflow_uuid IN (
+			SELECT workflow_uuid FROM workflow_status
+			WHERE queue_name = ? AND status = 'ENQUEUED'
+			ORDER BY `
+	claimSuffixSQL = `
+			LIMIT ?
+		)
+		RETURNING rowid AS row_id, workflow_uuid, name, input, priority, created_at, timeout_ms, deadline_ms;`
+)
+
+// dequeueWorkflows claims up to in.Limit workflows, records the dispatch for
+// rate limiting and returns the claimed rows in dispatch order. The rows carry
+// only what is needed to execute them.
+func (s *sqliteSystemDB) dequeueWorkflows(ctx context.Context, in dequeueInput) ([]WorkflowStatus, error) {
 	// Cheap read-only pre-check first: in steady state most queue ticks find
 	// nothing to dispatch, and skipping the write transaction (BEGIN
 	// IMMEDIATE) keeps idle polling off the SQLite writer lock. A row that
 	// lands between this check and the transaction below is simply picked up
-	// on the next tick.
+	// on the next tick. Two EXISTS instead of one OR: the latter makes SQLite
+	// walk every row the queue ever had.
 	hasWork := false
 	err := s.db.Exec(ctx, func(ctx context.Context, conn *sqlite.Conn) error {
 		stmt, err := conn.Prepare(ctx, `
 			SELECT EXISTS(
 				SELECT 1 FROM workflow_status
-				WHERE queue_name = ?
-				  AND (status = ? OR (status = ? AND delay_until_ms <= ?))
+				WHERE queue_name = ? AND status = 'ENQUEUED'
+			) OR EXISTS(
+				SELECT 1 FROM workflow_status
+				WHERE queue_name = ? AND status = 'DELAYED' AND delay_until_ms <= ?
 			) AS has_work;`,
-			in.QueueName, string(WorkflowStatusEnqueued), string(WorkflowStatusDelayed), nowMs())
+			in.QueueName, in.QueueName, nowMs())
 		if err != nil {
 			return err
 		}
@@ -931,18 +1027,20 @@ func (s *sqliteSystemDB) dequeueWorkflows(ctx context.Context, in dequeueInput) 
 		return nil, nil
 	}
 
-	var ids []string
-	err = s.db.Exec(ctx, func(ctx context.Context, conn *sqlite.Conn) (err error) {
-		defer conn.Save()(&err)
-
+	type claimedRow struct {
+		rowID int64
+		ws    WorkflowStatus
+	}
+	var claimed []claimedRow
+	err = s.db.Write(ctx, func(ctx context.Context, conn *sqlite.Conn) error {
 		now := nowMs()
 
 		// First, transition any DELAYED workflows whose delay_until has passed.
 		st1, err := conn.Prepare(ctx, `
 			UPDATE workflow_status
-			SET status = ?, updated_at = ?
-			WHERE queue_name = ? AND status = ? AND delay_until_ms <= ?;`,
-			string(WorkflowStatusEnqueued), now, in.QueueName, string(WorkflowStatusDelayed), now)
+			SET status = 'ENQUEUED', updated_at = ?
+			WHERE queue_name = ? AND status = 'DELAYED' AND delay_until_ms <= ?;`,
+			now, in.QueueName, now)
 		if err != nil {
 			return err
 		}
@@ -950,88 +1048,92 @@ func (s *sqliteSystemDB) dequeueWorkflows(ctx context.Context, in dequeueInput) 
 			return err
 		}
 
-		// Pick candidates.
-		order := "created_at ASC"
+		q := claimFIFOSQL
 		if in.WithPriority {
-			order = "priority ASC, created_at ASC"
+			q = claimPrioritySQL
 		}
-		q := fmt.Sprintf(`
-			SELECT workflow_uuid FROM workflow_status
-			WHERE queue_name = ? AND status = ?
-			ORDER BY %s
-			LIMIT ?;`, order)
-		st2, err := conn.Prepare(ctx, q, in.QueueName, string(WorkflowStatusEnqueued), in.Limit)
+		st2, err := conn.Prepare(ctx, q, in.ExecutorID, now, now, in.QueueName, in.Limit)
 		if err != nil {
 			return err
 		}
-		var picked []string
+		defer st2.Reset()
 		for {
 			hasRow, err := st2.Step()
 			if err != nil {
-				st2.Reset()
 				return err
 			}
 			if !hasRow {
 				break
 			}
-			picked = append(picked, st2.GetText("workflow_uuid"))
-		}
-		st2.Reset()
-		if len(picked) == 0 {
-			return nil
+			claimed = append(claimed, claimedRow{
+				rowID: st2.GetInt64("row_id"),
+				ws: WorkflowStatus{
+					ID:         st2.GetText("workflow_uuid"),
+					Status:     WorkflowStatusPending,
+					Name:       st2.GetText("name"),
+					ExecutorID: in.ExecutorID,
+					QueueName:  in.QueueName,
+					Priority:   int(st2.GetInt64("priority")),
+					CreatedAt:  tsToTime(st2.GetInt64("created_at")),
+					StartedAt:  tsToTime(now),
+					Timeout:    time.Duration(st2.GetInt64("timeout_ms")) * time.Millisecond,
+					Deadline:   tsToTime(st2.GetInt64("deadline_ms")),
+					rawInput:   st2.GetText("input"),
+				},
+			})
 		}
 
-		// Claim them: PENDING + executor_id.
-		args := []any{string(WorkflowStatusPending), in.ExecutorID, now, now}
-		placeholders := sqlite.Placeholders(len(picked))
-		for _, id := range picked {
-			args = append(args, id)
+		// RETURNING order is unspecified; restore dispatch order.
+		slices.SortFunc(claimed, func(a, b claimedRow) int {
+			if in.WithPriority && a.ws.Priority != b.ws.Priority {
+				return cmp.Compare(a.ws.Priority, b.ws.Priority)
+			}
+			if c := a.ws.CreatedAt.Compare(b.ws.CreatedAt); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.rowID, b.rowID)
+		})
+		for _, r := range claimed {
+			if err := insertQueueDispatch(ctx, conn, in.QueueName, r.ws.ID, now); err != nil {
+				return err
+			}
 		}
-		st3, err := conn.Prepare(ctx, fmt.Sprintf(`
-			UPDATE workflow_status
-			SET status = ?, executor_id = ?, started_at_ms = ?, updated_at = ?
-			WHERE workflow_uuid IN (%s);`, placeholders), args...)
-		if err != nil {
-			return err
-		}
-		if _, err := st3.Step(); err != nil {
-			return err
-		}
-		ids = picked
 		return nil
 	})
 	if err != nil {
 		return nil, wrapError(ErrUnknown, err, "dequeue workflows")
 	}
-	return ids, nil
+	out := make([]WorkflowStatus, len(claimed))
+	for i := range claimed {
+		out[i] = claimed[i].ws
+	}
+	return out, nil
 }
 
 func (s *sqliteSystemDB) recordQueueDispatch(ctx context.Context, queueName string, workflowIDs []string) error {
 	if len(workflowIDs) == 0 {
 		return nil
 	}
-	return s.db.Exec(ctx, func(ctx context.Context, conn *sqlite.Conn) (err error) {
-		defer conn.Save()(&err)
+	return s.db.Write(ctx, func(ctx context.Context, conn *sqlite.Conn) error {
 		now := nowMs()
-		// Single multi-row INSERT instead of one statement per workflow.
-		var sb strings.Builder
-		sb.WriteString("INSERT INTO queue_dispatch_log (queue_name, workflow_uuid, dispatched_at) VALUES ")
-		args := make([]any, 0, len(workflowIDs)*3)
-		for i, id := range workflowIDs {
-			if i > 0 {
-				sb.WriteString(", ")
+		for _, id := range workflowIDs {
+			if err := insertQueueDispatch(ctx, conn, queueName, id, now); err != nil {
+				return err
 			}
-			sb.WriteString("(?, ?, ?)")
-			args = append(args, queueName, id, now)
 		}
-		sb.WriteString(";")
-		stmt, err := conn.Prepare(ctx, sb.String(), args...)
-		if err != nil {
-			return err
-		}
-		_, err = stmt.Step()
-		return err
+		return nil
 	})
+}
+
+func insertQueueDispatch(ctx context.Context, conn *sqlite.Conn, queueName, workflowID string, now int64) error {
+	stmt, err := conn.Prepare(ctx, `
+		INSERT INTO queue_dispatch_log (queue_name, workflow_uuid, dispatched_at)
+		VALUES (?, ?, ?);`, queueName, workflowID, now)
+	if err != nil {
+		return err
+	}
+	_, err = stmt.Step()
+	return err
 }
 
 func (s *sqliteSystemDB) countQueueDispatches(ctx context.Context, queueName string, since time.Time) (int, error) {
@@ -1058,7 +1160,7 @@ func (s *sqliteSystemDB) countQueueDispatches(ctx context.Context, queueName str
 
 func (s *sqliteSystemDB) purgeQueueDispatches(ctx context.Context, before time.Time) (int, error) {
 	var deleted int
-	err := s.db.Exec(ctx, func(ctx context.Context, conn *sqlite.Conn) error {
+	err := s.db.Write(ctx, func(ctx context.Context, conn *sqlite.Conn) error {
 		del, err := conn.Prepare(ctx, `
 			DELETE FROM queue_dispatch_log
 			WHERE dispatched_at < ?;`, timeToMs(before))

@@ -2,6 +2,7 @@ package orc
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"time"
 )
@@ -46,7 +47,7 @@ type directHandle[R any] struct {
 }
 
 type workflowOutcome struct {
-	output any
+	output string // serialized
 	err    error
 }
 
@@ -77,7 +78,10 @@ func (h *directHandle[R]) GetResult(opts ...GetResultOption) (R, error) {
 			// repeat calls from the database.
 			return pollHandleResult[R](h.ctx, h.id, o)
 		}
-		return castOutcome[R](res, h.ctx)
+		if res.err != nil {
+			return zero[R](), res.err
+		}
+		return decodeOutput[R](res.output, h.ctx)
 	case <-deadline:
 		return zero[R](), ErrWorkflowAwaitTimeoutErr
 	case <-h.ctx.ctx.Done():
@@ -134,7 +138,7 @@ func pollHandleResult[R any](c *Context, id string, o *getResultOptions) (R, err
 	defer c.core.hub.unsubscribe(doneKey, wake)
 
 	for {
-		st, err := c.systemDB.getWorkflowStatus(c.ctx, id, true)
+		st, err := c.systemDB.getWorkflowOutcome(c.ctx, id)
 		if err != nil {
 			if c.ctx.Err() != nil {
 				return finalStatusRead[R](c, id)
@@ -161,14 +165,14 @@ func pollHandleResult[R any](c *Context, id string, o *getResultOptions) (R, err
 
 // terminalOutcome maps a terminal workflow row to a GetResult return value.
 // The third return value reports whether the row was terminal at all.
-func terminalOutcome[R any](c *Context, id string, st *WorkflowStatus) (R, error, bool) {
+func terminalOutcome[R any](c *Context, id string, st *workflowOutcomeRecord) (R, error, bool) {
 	switch st.Status {
 	case WorkflowStatusSuccess:
-		out, err := castOutput[R](st.Output, c)
+		out, err := decodeOutput[R](st.Output, c)
 		return out, err, true
 	case WorkflowStatusError:
-		if st.Error != nil {
-			return zero[R](), wrapError(ErrAwaitedWorkflowFailed, st.Error, "workflow %s failed", id), true
+		if st.ErrorString != "" {
+			return zero[R](), wrapError(ErrAwaitedWorkflowFailed, errors.New(st.ErrorString), "workflow %s failed", id), true
 		}
 		return zero[R](), ErrAwaitedWorkflowFailedErr, true
 	case WorkflowStatusCancelled:
@@ -187,7 +191,7 @@ func terminalOutcome[R any](c *Context, id string, st *WorkflowStatus) (R, error
 func finalStatusRead[R any](c *Context, id string) (R, error) {
 	rctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	st, err := c.systemDB.getWorkflowStatus(rctx, id, true)
+	st, err := c.systemDB.getWorkflowOutcome(rctx, id)
 	if err == nil && st != nil {
 		if out, terr, terminal := terminalOutcome[R](c, id, st); terminal {
 			return out, terr
@@ -196,27 +200,13 @@ func finalStatusRead[R any](c *Context, id string) (R, error) {
 	return zero[R](), c.ctx.Err()
 }
 
-func castOutcome[R any](o workflowOutcome, c *Context) (R, error) {
-	if o.err != nil {
-		return zero[R](), o.err
-	}
-	return castOutput[R](o.output, c)
-}
-
-func castOutput[R any](v any, c *Context) (R, error) {
-	if v == nil {
+// decodeOutput decodes a serialized workflow output straight into R.
+func decodeOutput[R any](encoded string, c *Context) (R, error) {
+	if encoded == "" {
 		return zero[R](), nil
 	}
-	if typed, ok := v.(R); ok {
-		return typed, nil
-	}
-	// Try to serialize/deserialize through the configured serializer to coerce types.
-	enc, err := c.cfg.Serializer.Encode(v)
-	if err != nil {
-		return zero[R](), err
-	}
 	var dst R
-	out, err := c.cfg.Serializer.Decode(enc, &dst)
+	out, err := c.cfg.Serializer.Decode(encoded, &dst)
 	if err != nil {
 		return zero[R](), err
 	}
