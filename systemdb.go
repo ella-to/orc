@@ -2,8 +2,13 @@ package orc
 
 import (
 	"context"
+	"errors"
 	"time"
 )
+
+// errStepRecorded reports that a step already has a recorded outcome, i.e.
+// another execution of the same workflow got there first.
+var errStepRecorded = errors.New("step already recorded")
 
 // systemDatabase is the persistence boundary that ORC sits on top of. Every
 // operation that needs durability flows through one of these methods. Having
@@ -17,6 +22,7 @@ type systemDatabase interface {
 	// Workflow status.
 	insertWorkflow(ctx context.Context, in insertWorkflowInput) (insertWorkflowResult, error)
 	getWorkflowStatus(ctx context.Context, workflowID string, loadIO bool) (*WorkflowStatus, error)
+	getWorkflowOutcome(ctx context.Context, workflowID string) (*workflowOutcomeRecord, error)
 	listWorkflows(ctx context.Context, in listWorkflowsInput) ([]WorkflowStatus, error)
 	countWorkflows(ctx context.Context, in listWorkflowsInput) (int, error)
 	updateWorkflowStatus(ctx context.Context, in updateWorkflowStatusInput) error
@@ -28,6 +34,7 @@ type systemDatabase interface {
 
 	// Steps.
 	checkStepOutput(ctx context.Context, workflowID string, functionID int) (*stepRecord, error)
+	lastRecordedStep(ctx context.Context, workflowID string) (int, error)
 	recordStepOutput(ctx context.Context, in recordStepInput) error
 	listSteps(ctx context.Context, workflowID string) ([]StepInfo, error)
 
@@ -38,7 +45,7 @@ type systemDatabase interface {
 	getEvent(ctx context.Context, workflowID, key string) (*eventRecord, error)
 
 	// Queue dispatching.
-	dequeueWorkflows(ctx context.Context, in dequeueInput) ([]string, error)
+	dequeueWorkflows(ctx context.Context, in dequeueInput) ([]WorkflowStatus, error)
 	recordQueueDispatch(ctx context.Context, queueName string, workflowIDs []string) error
 	countQueueDispatches(ctx context.Context, queueName string, since time.Time) (int, error)
 	countActiveQueueWorkflows(ctx context.Context, queueName, executorID string) (int, error)
@@ -56,6 +63,9 @@ type insertWorkflowInput struct {
 	// EncodedInput, when non-empty, is the already-serialized form of
 	// Status.Input; the DB layer persists it as-is instead of re-encoding.
 	EncodedInput string
+	// ParentStep, when set, checkpoints the spawn in the parent workflow in the
+	// same transaction, only if the row is actually inserted.
+	ParentStep *recordStepInput
 }
 
 type insertWorkflowResult struct {
@@ -67,6 +77,13 @@ type insertWorkflowResult struct {
 	// RawInput is the serialized input text of the row in the DB. Callers use
 	// it for exact idempotency comparisons without re-encoding.
 	RawInput string
+}
+
+// workflowOutcomeRecord is the subset of a workflow row GetResult needs.
+type workflowOutcomeRecord struct {
+	Status      WorkflowStatusType
+	Output      string // still serialized
+	ErrorString string
 }
 
 type updateWorkflowStatusInput struct {

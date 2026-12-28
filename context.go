@@ -75,8 +75,12 @@ type activeWorkflow struct {
 // owning workflow id.
 type withinWorkflowState struct {
 	workflowID string
-	nextStep   int
-	mu         sync.Mutex
+	// lastRecorded is the highest step ID checkpointed before this execution
+	// began (-1 if none). Later steps can't have an outcome to replay, so the
+	// per-step lookup is skipped for them.
+	lastRecorded int
+	nextStep     int
+	mu           sync.Mutex
 }
 
 func (w *withinWorkflowState) takeStepID() int {

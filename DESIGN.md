@@ -231,13 +231,17 @@ The queue runner (`queue.go:queueRunner.run`) ticks at
 rate limit → worker (per-process) concurrency → global concurrency, then
 calls `systemDatabase.dequeueWorkflows` for the resulting batch size.
 
-Two latency/throughput refinements:
+Three latency/throughput refinements:
 
 - **Queue wake.** Enqueuing in-process (`RunWorkflow` with `WithQueue`,
   `ResumeWorkflow`, `ForkWorkflow`, a cron tick) nudges the runner via a
   buffered wake channel, so dispatch doesn't wait out the poll interval.
   The interval tick remains the fallback for rows enqueued by *other*
   processes.
+- **Continuous drain.** A full batch re-wakes the runner immediately, and so
+  does a workflow finishing on a queue with a concurrency limit. A backlog is
+  therefore worked off as fast as the queue's limits allow, not one batch per
+  poll interval.
 - **Idle pre-check.** `dequeueWorkflows` first runs a read-only
   `SELECT EXISTS(...)`; only when there is something to claim does it open
   the write transaction. Idle polling therefore never touches SQLite's
@@ -391,7 +395,8 @@ UNIQUE (queue_name, deduplication_id)
 Indices:
 
 - `idx_workflow_status_status` — supports `ListWorkflows` filtered by status.
-- `idx_workflow_status_queue_dequeue` — `(queue_name, status, priority, created_at)`. The composite key the queue runner's dequeue scan uses.
+- `idx_workflow_status_queue_priority` — `(queue_name, status, priority, created_at)`, queued rows only. Priority dequeue and concurrency counts.
+- `idx_workflow_status_queue_fifo` — `(queue_name, created_at)`, `ENQUEUED` queued rows only. FIFO dequeue without a sort.
 - `idx_workflow_status_executor` — `(executor_id, status)`. Used by the recovery pass.
 
 #### Status state machine
@@ -415,6 +420,9 @@ Indices:
 
 `IsTerminal()` covers the bottom row — those are end states until an
 explicit `ResumeWorkflow` / `ForkWorkflow` re-opens the workflow.
+
+Direct (no-queue) runs are inserted as `PENDING` right away: they start
+immediately, so a separate ENQUEUED → PENDING write would buy nothing.
 
 ### 4.2 `operation_outputs` — one row per recorded step
 
@@ -482,10 +490,11 @@ the last `Period`. Not garbage-collected automatically yet — see §10.
 holds N connections (default 8); writers serialise via the underlying
 SQLite writer lock. `orc` interacts with the pool through two patterns:
 
-1. **`db.Exec(ctx, fn)` with `defer conn.Save(&err)`** — opens a
-   `BEGIN IMMEDIATE` transaction; commits on `nil` return, rolls back on
-   error. Used for writes.
-2. **`db.Exec(ctx, fn)` without `Save`** — read-only; conn returned to
+1. **`db.Write(ctx, fn)`** — runs on the database's single writer
+   connection inside a `BEGIN IMMEDIATE` transaction; commits on `nil`
+   return, rolls back on error. Writers queue in Go instead of contending
+   for SQLite's lock.
+2. **`db.Exec(ctx, fn)`** — read-only; conn returned to
    the pool when the closure returns.
 
 Every `conn.Prepare(...)` for a `SELECT` is followed by `defer
@@ -498,10 +507,12 @@ Earlier development saw this exact panic; the fix was systematic.
 Hot writers in steady state:
 
 - **insertWorkflow** — when starting workflows. One small INSERT.
-- **updateWorkflowStatus** — at PENDING transition, finalisation, retries.
+- **updateWorkflowStatus** — at finalisation, and at the PENDING transition
+  of recovered workflows.
 - **recordStepOutput** — once per step.
 - **dequeueWorkflows** — single transaction per queue tick that does
-  one DELAYED→ENQUEUED UPDATE, one SELECT, and one bulk UPDATE.
+  one DELAYED→ENQUEUED UPDATE, one claiming UPDATE … RETURNING, and the
+  dispatch-log INSERTs.
 
 Read paths (status polling, GetEvent, popNotification) don't take the
 writer lock and parallelise across the read-only conns in the pool.
@@ -547,16 +558,16 @@ RunWorkflow
   registry.get(fqn)
   serializer.Encode(input)
   insertWorkflow ─────────────────────────────────────────────────────────────────►  INSERT workflow_status
-                                                                                      status=ENQUEUED
+                                                                                      status=PENDING, attempts=1
                                                                                     (or read existing row)
   active.Store(wfID, resultCh)
   workflowsWg.Add(1)
   go runWorkflowExecution ─────►  runWorkflowExecution starts
-  return directHandle                updateWorkflowStatus ────────────────────────►  status=PENDING, attempts++
+  return directHandle
                                      entry.Wrapper(wc, inputStr)
                                        RunAsStep #0
-                                         checkStepOutput ─────────────────────────►  SELECT operation_outputs
-                                         (none) → run step closure
+                                         (step ID ≤ last recorded step? replay it)
+                                         run step closure
                                          recordStepOutput ────────────────────────►  INSERT operation_outputs
                                        RunAsStep #1
                                          ...
@@ -599,9 +610,9 @@ runner's process. From that point the lifecycle matches §6.
 ### 6.3 `runRegisteredWorkflowFromDB`
 
 Used by both the queue runner and the recovery pass. It looks up the
-workflow by `status.Name`, encodes the recorded `Input` back into the
-on-the-wire form, and starts a fresh worker goroutine that calls
-`runWorkflowExecution`. Because all step outputs already in
+workflow by `status.Name` and starts a fresh worker goroutine that calls
+`runWorkflowExecution` with the recorded input. One query finds the last
+recorded step; steps past it skip the lookup. Because all step outputs already in
 `operation_outputs` are honoured, the workflow resumes from its last
 checkpoint.
 
@@ -625,28 +636,26 @@ for each registered queue q:
     if global concurrency configured:
        (similar global-active count)
        if limit <= 0: skip
-    ids = systemDB.dequeueWorkflows({queue, limit, executor, priority})
-    if not ids: skip
-    recordQueueDispatch(q.Name, ids)
-    for each id:
-      st = getWorkflowStatus(id, loadIO=true)
-      runRegisteredWorkflowFromDB(c, *st)
+    rows = systemDB.dequeueWorkflows({queue, limit, executor, priority})
+    if not rows: skip
+    if len(rows) == limit: wakeQueue()
+    for each row:
+      startWorkflowFromRow(c, row, claimed=true)
 ```
 
 `dequeueWorkflows` runs in a single transaction:
 
 1. UPDATE `DELAYED → ENQUEUED` for any rows whose `delay_until_ms <= now`.
-2. SELECT candidate workflow IDs ordered by `priority ASC, created_at
-   ASC` (or `created_at ASC` if priority not enabled).
-3. UPDATE the picked rows to `PENDING`, set `executor_id`,
-   `started_at_ms`.
+2. UPDATE … RETURNING the first `limit` rows by `priority ASC, created_at
+   ASC` (or `created_at ASC` if priority not enabled) to `PENDING`, set
+   `executor_id`, `started_at_ms`, and bump `attempts`.
+3. INSERT the claims into `queue_dispatch_log` for rate-limit accounting.
 
-Because step 3 atomically claims the rows, two queue runners pointing at
+Because step 2 atomically claims the rows, two queue runners pointing at
 the same DB cannot dispatch the same workflow twice — the slower one
 will see the rows in PENDING already on its next attempt.
 
-`recordQueueDispatch` writes to `queue_dispatch_log` for rate-limit
-accounting. A janitor runs inside `queueRunner.run` (every
+A janitor runs inside `queueRunner.run` (every
 `QueueDispatchLogPurgeInterval`, default 1 minute) and deletes rows
 older than `max(QueueDispatchLogRetention, 2 × longest configured
 RateLimiter.Period)` so the table stays bounded regardless of dispatch
@@ -692,8 +701,8 @@ Two points worth highlighting:
 
 - **PENDING** workflows were caught mid-run by the previous crash.
 - **ENQUEUED with no queue** workflows are direct-execution workflows
-  that crashed *before* the worker goroutine got a chance to flip them
-  to PENDING. Without this branch they would silently never be picked
+  written by older versions, which inserted them as ENQUEUED and crashed
+  *before* the worker goroutine flipped them to PENDING. Without this branch they would silently never be picked
   up. Queued workflows are not part of recovery — they're the queue
   runner's responsibility.
 - The `executor_id` filter scopes recovery to this process. Two
@@ -786,7 +795,7 @@ These are real, intentional gaps. Each is fixable but not yet fixed.
   workflow ID `sched-<name>-<unix_seconds>`. Concurrent inserts from
   peer executors collapse to a single workflow row via the
   `workflow_status.workflow_uuid` PK + `INSERT … ON CONFLICT DO NOTHING`
-  + `changes()` detection in `insertWorkflow`.
+  + `RETURNING` detection in `insertWorkflow`.
 
 ---
 
